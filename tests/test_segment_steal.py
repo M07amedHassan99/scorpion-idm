@@ -104,5 +104,77 @@ class SegmentStealTests(unittest.TestCase):
             srv.server_close()
 
 
+class VideoLinkRefreshTests(unittest.TestCase):
+    """The video engine gets fresh links when the old ones are refused, and keeps the bytes it has."""
+
+    def _serve(self, payload, allowed_old):
+        counts = {"old": 0, "new": 0}
+        lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                which = "new" if self.path.startswith("/new") else "old"
+                with lock:
+                    counts[which] += 1
+                    refused = which == "old" and counts["old"] > allowed_old
+                if refused:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start, end = map(int, self.headers["Range"][6:].split("-"))
+                body = payload[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", '"same-video"')
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}", counts
+
+    def _run(self, folder, base, refresh):
+        e = _make_engine(folder)
+        item = {"id": "vid1", "connections": 8, "referer": "", "userAgent": "", "acceptLanguage": ""}
+        ctrl = {"aborted": False, "last_bytes": 0, "last_time": time.time()}
+        reqs = [{"url": base + "/old/v.mp4", "protocol": "https", "format_id": "18", "ext": "mp4",
+                 "vcodec": "avc1", "acodec": "mp4a"}]
+        out = str(folder / "video_out")
+        with patch.object(sq.time, "sleep", side_effect=lambda _s: _REAL_SLEEP(0.002)):
+            ok = e._download_video_streams_16ports(item, ctrl, reqs, out, "", False, "best", None, refresh=refresh)
+        return ok, item
+
+    def test_refused_links_are_refreshed_and_download_continues(self):
+        payload = os.urandom(6 * MB)
+        base, counts = self._serve(payload, allowed_old=5)  # the probe and four parts, then refused
+        calls = []
+
+        def refresh():
+            calls.append(1)
+            return [{"format_id": "18", "url": base + "/new/v.mp4"}]
+
+        with tempfile.TemporaryDirectory() as td:
+            ok, item = self._run(Path(td), base, refresh)
+            self.assertTrue(ok)
+            self.assertEqual(len(calls), 1, "one refresh serves every port")
+            self.assertGreater(counts["new"], 0)
+            self.assertEqual(Path(item["_videoOutput"]).read_bytes(), payload)
+
+    def test_refresh_rejects_a_different_stream(self):
+        payload = os.urandom(2 * MB)
+        base, _ = self._serve(payload, allowed_old=3)
+        with tempfile.TemporaryDirectory() as td:
+            ok, item = self._run(Path(td), base, lambda: [{"format_id": "22", "url": base + "/new/v.mp4"}])
+            self.assertFalse(ok)
+            self.assertTrue(item.get("_staleLinks"), "the fallback must extract fresh links")
+
+
 if __name__ == "__main__":
     unittest.main()
