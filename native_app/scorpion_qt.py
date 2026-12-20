@@ -657,6 +657,20 @@ def register_native_messaging_hosts(app_data_dir: str = "", write_registry: bool
 
 CHANGELOG_HISTORY = [
     {
+        "version": "2.1.35",
+        "date": "2026-12-20",
+        "title_ar": "تحميلات تكتمل بدل ما تفشل في الآخر",
+        "title_en": "Downloads that finish instead of failing at the end",
+        "ar": [
+            "إصلاح تحميلات كانت توصل 100% ثم تظهر خطأ 403، مع أن الملف نزل كاملًا.",
+            "إصلاح حالة نادرة كان التحميل فيها يبدأ من الصفر بعد انقطاع الاتصال قرب نهايته.",
+        ],
+        "en": [
+            "Fixed downloads that reached 100% and then showed error 403 even though the whole file had arrived.",
+            "Fixed a rare case where a download restarted from zero after the connection dropped near the end.",
+        ],
+    },
+    {
         "version": "2.1.34",
         "date": "2026-11-27",
         "title_ar": "ربط تلقائي مع إضافة المتصفح",
@@ -4504,6 +4518,19 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                     time.sleep(0.4)
                 if ctrl["aborted"]:
                     return
+                with ctrl["file_lock"]:
+                    done_already = item["supportsRange"] and seg["endByte"] >= 0 and (
+                        seg["currentByte"] > seg["endByte"] or (attempt > 0 and self._segment_range_covered(item, seg))
+                    )
+                    if done_already:
+                        seg["currentByte"] = max(seg["currentByte"], seg["endByte"] + 1)
+                if done_already:
+                    # Its range was shortened by a helper, or another connection already wrote it: never
+                    # re-request it (an empty range would look like "no range support" and restart from zero).
+                    with ctrl["act_lock"]:
+                        ctrl["active"] = max(0, ctrl["active"] - 1)
+                    self._on_segment_done(item, seg, ctrl)
+                    return
 
                 retry_reason = None
                 released = False
@@ -4764,6 +4791,18 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             return
         failed = [s for s in segs if s.get("status") == "error"]
         if failed:
+            # A helper connection that took half of another part can be refused (e.g. the link expired),
+            # while the original connection kept streaming and already wrote those bytes. Then nothing is missing.
+            with ctrl["file_lock"]:
+                if all(self._segment_range_covered(item, s) for s in failed):
+                    for s in failed:
+                        s["status"] = "completed"
+                        s["info"] = "Complete"
+                        s["currentByte"] = s["endByte"] + 1
+                    if all(s.get("status") == "completed" for s in segs) and not ctrl.get("finalizing"):
+                        ctrl["finalizing"] = True
+                        self._finalize(item, ctrl)
+                    return
             self.controllers.pop(item["id"], None)
             ctrl["aborted"] = True
             try:
@@ -4805,8 +4844,28 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                         threading.Thread(target=self._run_segment_worker, args=(item, completed_seg, ctrl), daemon=True).start()
                         return
 
-            if all(s["status"] == "completed" for s in item["segments"]):
+            if all(s["status"] == "completed" for s in item["segments"]) and not ctrl.get("finalizing"):
+                ctrl["finalizing"] = True
                 self._finalize(item, ctrl)
+
+    @staticmethod
+    def _segment_range_covered(item: dict, seg: dict) -> bool:
+        """True when the part's missing bytes were already written by other parts.
+        Each part writes one contiguous run from its startByte up to its currentByte."""
+        end = seg.get("endByte", -1)
+        pos = seg.get("currentByte", 0)
+        if end < 0:
+            return False
+        others = [o for o in item.get("segments") or [] if o is not seg]
+        while pos <= end:
+            reach = max(
+                (o.get("currentByte", 0) for o in others if o.get("startByte", 0) <= pos < o.get("currentByte", 0)),
+                default=pos,
+            )
+            if reach <= pos:
+                return False
+            pos = reach
+        return True
 
     def _scrape_media_urls(self, page_url: str, referer: str = "") -> list:
         """Fetch an embed/player page and pull out .m3u8 / .mp4 links (incl. escaped JSON)."""
