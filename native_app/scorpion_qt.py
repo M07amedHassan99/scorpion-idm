@@ -237,7 +237,7 @@ def glyph_icon(code: str, color: str = None, size: int = 16) -> QIcon:
     return QIcon(pm)
 
 
-APP_VERSION = "2.1.34"
+APP_VERSION = "2.1.36"
 
 # External programs shipped with the app: <install>/tools (ffmpeg, ffprobe + DLLs, QuickJS) and <install>/build (aria2c)
 TOOLS_DIR = os.path.join(RESOURCE_ROOT, "tools")
@@ -656,6 +656,34 @@ def register_native_messaging_hosts(app_data_dir: str = "", write_registry: bool
 
 
 CHANGELOG_HISTORY = [
+    {
+        "version": "2.1.36",
+        "date": "2026-12-20",
+        "title_ar": "فيديوهات يوتيوب تكمّل من مكانها",
+        "title_en": "YouTube videos continue where they stopped",
+        "ar": [
+            "لو يوتيوب رفض رابط الفيديو في نص التحميل، البرنامج يجيب رابط جديد ويكمّل من نفس النقطة بدل ما يبدأ من الأول.",
+            "زر إعادة المحاولة يفضل شغال بعد أي خطأ.",
+        ],
+        "en": [
+            "If YouTube refuses the video link mid-download, the app gets a new link and continues from the same point instead of starting over.",
+            "The Retry button stays available after any error.",
+        ],
+    },
+    {
+        "version": "2.1.35",
+        "date": "2026-12-20",
+        "title_ar": "تحميلات تكتمل بدل ما تفشل في الآخر",
+        "title_en": "Downloads that finish instead of failing at the end",
+        "ar": [
+            "إصلاح تحميلات كانت توصل 100% ثم تظهر خطأ 403، مع أن الملف نزل كاملًا.",
+            "إصلاح حالة نادرة كان التحميل فيها يبدأ من الصفر بعد انقطاع الاتصال قرب نهايته.",
+        ],
+        "en": [
+            "Fixed downloads that reached 100% and then showed error 403 even though the whole file had arrived.",
+            "Fixed a rare case where a download restarted from zero after the connection dropped near the end.",
+        ],
+    },
     {
         "version": "2.1.34",
         "date": "2026-11-27",
@@ -2112,7 +2140,8 @@ class IDMProgressDialog(QDialog):
             and (not is_drm_err)
             and (not browser_owned or status not in ("downloading", "error"))
         )
-        self.btn_toggle.setEnabled(phase not in ("merging", "verifying", "saving"))
+        # Locked only while the file is being finished; a failed download keeps its last phase but must stay retryable
+        self.btn_toggle.setEnabled(not (status == "downloading" and phase in ("merging", "verifying", "saving")))
         self.btn_cancel.setVisible(not finished)
         self.btn_open_folder.setEnabled(
             any(os.path.exists(pth) for pth in (item.get("filePath") or "", item.get("tempFilePath") or "", item.get("saveDir") or "") if pth)
@@ -4584,6 +4613,19 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                     time.sleep(0.4)
                 if ctrl["aborted"]:
                     return
+                with ctrl["file_lock"]:
+                    done_already = item["supportsRange"] and seg["endByte"] >= 0 and (
+                        seg["currentByte"] > seg["endByte"] or (attempt > 0 and self._segment_range_covered(item, seg))
+                    )
+                    if done_already:
+                        seg["currentByte"] = max(seg["currentByte"], seg["endByte"] + 1)
+                if done_already:
+                    # Its range was shortened by a helper, or another connection already wrote it: never
+                    # re-request it (an empty range would look like "no range support" and restart from zero).
+                    with ctrl["act_lock"]:
+                        ctrl["active"] = max(0, ctrl["active"] - 1)
+                    self._on_segment_done(item, seg, ctrl)
+                    return
 
                 retry_reason = None
                 released = False
@@ -4844,6 +4886,18 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             return
         failed = [s for s in segs if s.get("status") == "error"]
         if failed:
+            # A helper connection that took half of another part can be refused (e.g. the link expired),
+            # while the original connection kept streaming and already wrote those bytes. Then nothing is missing.
+            with ctrl["file_lock"]:
+                if all(self._segment_range_covered(item, s) for s in failed):
+                    for s in failed:
+                        s["status"] = "completed"
+                        s["info"] = "Complete"
+                        s["currentByte"] = s["endByte"] + 1
+                    if all(s.get("status") == "completed" for s in segs) and not ctrl.get("finalizing"):
+                        ctrl["finalizing"] = True
+                        self._finalize(item, ctrl)
+                    return
             self.controllers.pop(item["id"], None)
             ctrl["aborted"] = True
             try:
@@ -4885,8 +4939,28 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                         threading.Thread(target=self._run_segment_worker, args=(item, completed_seg, ctrl), daemon=True).start()
                         return
 
-            if all(s["status"] == "completed" for s in item["segments"]):
+            if all(s["status"] == "completed" for s in item["segments"]) and not ctrl.get("finalizing"):
+                ctrl["finalizing"] = True
                 self._finalize(item, ctrl)
+
+    @staticmethod
+    def _segment_range_covered(item: dict, seg: dict) -> bool:
+        """True when the part's missing bytes were already written by other parts.
+        Each part writes one contiguous run from its startByte up to its currentByte."""
+        end = seg.get("endByte", -1)
+        pos = seg.get("currentByte", 0)
+        if end < 0:
+            return False
+        others = [o for o in item.get("segments") or [] if o is not seg]
+        while pos <= end:
+            reach = max(
+                (o.get("currentByte", 0) for o in others if o.get("startByte", 0) <= pos < o.get("currentByte", 0)),
+                default=pos,
+            )
+            if reach <= pos:
+                return False
+            pos = reach
+        return True
 
     def _scrape_media_urls(self, page_url: str, referer: str = "") -> list:
         """Fetch an embed/player page and pull out .m3u8 / .mp4 links (incl. escaped JSON)."""
@@ -5627,8 +5701,11 @@ class ScorpionNativeEngine(BrowserTransferMixin):
         has_ffmpeg: bool,
         q: str,
         cookiejar=None,
+        refresh=None,
     ) -> bool:
         """
+        refresh: optional callable returning freshly extracted formats, used when the server stops
+        accepting the stream links mid-download (expired or revoked), so the download continues in place.
         Downloads direct HTTP/HTTPS video (and audio) streams using Scorpion's 16-port
         parallel HTTP Range engine, then merges/converts via FFmpeg if needed.
         Returns True if handled, or False if the stream is HLS/DASH and should use 16-port fragment engine.
@@ -5681,6 +5758,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             part_path = os.path.join(item_temp_dir, f"stream{idx}.{ext}.part")
             stream_specs.append({
                 "idx": idx,
+                "formatId": f.get("format_id") or "",
                 "url": s_url,
                 "headers": hdrs,
                 "size": exact_sz,
@@ -5791,6 +5869,37 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             self.save_state()
 
         entity_mismatch = threading.Event()
+        link_state = {"lock": threading.Lock(), "gen": 0, "refreshes": 0, "refused": False}
+
+        def refresh_links(seen_gen: int) -> bool:
+            """Swap in fresh links for the same streams (same format, size and validators). One at a time."""
+            with link_state["lock"]:
+                if link_state["gen"] != seen_gen:
+                    return True  # another port already refreshed them
+                if not refresh or link_state["refreshes"] >= 3 or ctrl["aborted"]:
+                    return False
+                link_state["refreshes"] += 1
+                try:
+                    fresh = refresh() or []
+                except Exception:
+                    return False
+                updates = []
+                for sp in stream_specs:
+                    m = next((f for f in fresh if sp["formatId"] and f.get("format_id") == sp["formatId"]), None)
+                    new_url = ((m or {}).get("url") or "").strip()
+                    if not new_url.startswith(("http://", "https://")):
+                        return False
+                    new_hdrs = dict(sp["headers"])
+                    if isinstance(m.get("http_headers"), dict):
+                        new_hdrs.update(m["http_headers"])
+                    size, ok_range, etag, lm, _raw = self._probe_video_stream_meta(new_url, new_hdrs, 0, cookiejar)
+                    if not ok_range or size != sp["size"] or not _pair_validator_matches(sp, etag, lm):
+                        return False
+                    updates.append((sp, new_url, new_hdrs))
+                for sp, new_url, new_hdrs in updates:
+                    sp["url"], sp["headers"] = new_url, new_hdrs
+                link_state["gen"] += 1
+                return True
 
         def port_worker(seg: dict, sp: dict):
             is_yt_cdn = "googlevideo.com" in sp["url"].lower()
@@ -5799,12 +5908,15 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             while seg["localCur"] <= seg["localEnd"] and not ctrl["aborted"] and not entity_mismatch.is_set():
                 req_start = seg["localCur"]
                 req_end = min(seg["localEnd"], req_start + block_size - 1) if is_yt_cdn else seg["localEnd"]
+                gen = link_state["gen"]
                 hdrs = dict(sp["headers"])
                 hdrs["Range"] = f"bytes={req_start}-{req_end}"
                 hdrs["Accept-Encoding"] = "identity"
                 try:
                     with self._http_session(cookiejar) as _sess:
                         with _sess.get(sp["url"], headers=hdrs, stream=True, timeout=20, allow_redirects=True) as resp:
+                            if resp.status_code in (401, 403, 410):
+                                raise PermissionError(f"HTTP {resp.status_code}")
                             content_range = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("Content-Range", "").strip())
                             if resp.status_code != 206 or not content_range or tuple(map(int, content_range.groups())) != (req_start, req_end, sp["size"]):
                                 raise RuntimeError("The server returned the wrong byte range")
@@ -5845,6 +5957,14 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 except Exception as e:
                     if ctrl["aborted"]:
                         return
+                    if isinstance(e, PermissionError):
+                        # The link was refused: get fresh links and continue from the same byte
+                        seg["info"] = "Refreshing link..."
+                        if refresh_links(gen):
+                            retries = 0
+                            seg["info"] = "Receiving data..."
+                            continue
+                        link_state["refused"] = True
                     retries += 1
                     if retries > 6:
                         seg["status"] = "error"
@@ -5888,6 +6008,8 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             item.pop("videoValidators", None)
             item.pop("videoLayout", None)
             item["useRangeVideoEngine"] = False
+            if link_state["refused"]:
+                item["_staleLinks"] = True  # the fallback must not reuse the refused links
             return False
 
         # Merge / finalize output
@@ -6120,11 +6242,20 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 reqs = info.get("requested_formats") or [info]
 
                 # 2) Try Scorpion's 16-port HTTP Range Video Engine first (for YouTube / MP4 streams)
+                def refresh_formats():
+                    fresh = self._extract_with_fallback(ydl, item)
+                    return (fresh.get("requested_formats") or [fresh]) if isinstance(fresh, dict) else []
+
                 handled_by_16_ports = self._download_video_streams_16ports(
-                    item, ctrl, reqs, temp_base, ffmpeg_bin, has_ffmpeg, q, ydl.cookiejar
+                    item, ctrl, reqs, temp_base, ffmpeg_bin, has_ffmpeg, q, ydl.cookiejar, refresh=refresh_formats
                 )
                 if ctrl["aborted"]:
                     return
+                if not handled_by_16_ports and item.pop("_staleLinks", False):
+                    fresh = self._extract_with_fallback(ydl, item)
+                    if isinstance(fresh, dict):
+                        info = fresh
+                        reqs = info.get("requested_formats") or [info]
 
                 # 3) If HLS (.m3u8) / DASH (.mpd), run yt-dlp with 16 parallel fragment ports
                 if not handled_by_16_ports:
@@ -6224,6 +6355,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 item["status"] = "error"
                 item["errorMsg"] = msg[:160]
                 item["speed"] = 0
+                item["phase"] = ""
                 for s in item.get("segments") or []:
                     if s.get("status") != "completed":
                         s["status"] = "error"
@@ -6659,7 +6791,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             item["filename"] = os.path.basename(destination)
         except Exception as err:
             if not ctrl["aborted"]:
-                item.update(status="error", speed=0, errorMsg=str(err)[:160])
+                item.update(status="error", speed=0, errorMsg=str(err)[:160], phase="")
                 self.save_state()
             return
         finally:

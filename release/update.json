@@ -1,18 +1,20 @@
 {
-  "version": "2.1.34",
-  "publishedAt": "2026-11-27",
+  "version": "2.1.36",
+  "publishedAt": "2026-12-20",
   "packageFile": "Scorpion-Update-Payload.zip",
-  "sha256": "18baea9654a0d3143063243cf58173ec229899064be3af62ec893bbf1cf12df4",
-  "sourceSha256": "4b5dfd02bd96d305c2e90703d413220773c5542a573cc721fdc196abc968ced6",
-  "extensionSha256": "4d06360e75015a4d2607ae8e6aaec57d0637d61d3bf981306c429c25fe5ab330",
+  "sha256": "f6af280586df0cb7cc72d81843688374180fb572bcfa195b3fa0f9397369c1da",
+  "sourceSha256": "82faf786bd9732ba07c0f88c6d98b2e46c94912694d5fdee3f9d3f5aed19ed15",
+  "extensionSha256": "48d83e7f36c0694db1e9fbe92b28263e733c7e26c04c9ea54ba4d37876879ce5",
   "downloadUrl": "https://github.com/Mahmoud-847/scorpion-idm/raw/main/release/Scorpion-Update-Payload.zip",
-  "title_ar": "ربط تلقائي مع إضافة المتصفح",
-  "title_en": "Automatic browser connection",
+  "title_ar": "فيديوهات يوتيوب تكمّل من مكانها",
+  "title_en": "YouTube videos continue where they stopped",
   "changelog_ar": [
-    "نسخة متجر Microsoft تتصل بإضافة سكوربيون من متجر Edge تلقائيًا، دون إدخال أي رمز."
+    "لو يوتيوب رفض رابط الفيديو في نص التحميل، البرنامج يجيب رابط جديد ويكمّل من نفس النقطة بدل ما يبدأ من الأول.",
+    "زر إعادة المحاولة يفضل شغال بعد أي خطأ."
   ],
   "changelog_en": [
-    "The Microsoft Store edition connects to the Scorpion extension from the Edge store automatically, with no code to enter."
+    "If YouTube refuses the video link mid-download, the app gets a new link and continues from the same point instead of starting over.",
+    "The Retry button stays available after any error."
   ],
   "tools": {
     "version": "e6ba2ae25e2d",
